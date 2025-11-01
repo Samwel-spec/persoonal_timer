@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Personal Activity Scheduler</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+        body { font-family: 'Inter', sans-serif; background-color: #f7f9fb; }
+        .card { background: white; border-radius: 12px; box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.05), 0 4px 6px -2px rgba(0, 0, 0, 0.05); }
+        .input-group label { font-weight: 600; color: #374151; }
+        .input-group input, .input-group textarea { border: 1px solid #d1d5db; border-radius: 8px; padding: 10px; width: 100%; transition: border-color 0.2s; }
+        .input-group input:focus, .input-group textarea:focus { border-color: #4f46e5; outline: none; box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.2); }
+        .btn-primary { background-color: #4f46e5; color: white; transition: background-color 0.2s, transform 0.1s; }
+        .btn-primary:hover { background-color: #4338ca; transform: translateY(-1px); }
+        .reminder-indicator { animation: pulse 1.5s infinite; }
+        @keyframes pulse {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(76, 175, 80, 0.7); }
+            70% { box-shadow: 0 0 0 10px rgba(76, 175, 80, 0); }
+        }
+        .activity-row:hover { background-color: #f3f4f6; }
+    </style>
+</head>
+<body class="p-4 md:p-8">
+
+    <div class="max-w-4xl mx-auto">
+        <h1 class="text-3xl font-bold text-gray-900 mb-6 text-center">My Productivity Planner</h1>
+        
+        <!-- Notification Status and Permission -->
+        <div id="notification-status-card" class="card p-4 mb-6 flex justify-between items-center transition duration-300">
+            <span id="notification-status" class="font-medium text-sm">Checking notification permissions...</span>
+            <button id="enable-notifications" class="text-sm px-3 py-1.5 rounded-lg font-semibold bg-green-500 text-white hover:bg-green-600 hidden">Enable Notifications</button>
+        </div>
+
+        <!-- Activity Form -->
+        <div class="card p-6 mb-8">
+            <h2 class="text-xl font-semibold mb-4 text-gray-800">Schedule New Activity</h2>
+            <form id="activity-form" class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div class="input-group">
+                    <label for="activity-name" class="block mb-1 text-sm">Activity</label>
+                    <input type="text" id="activity-name" required placeholder="Meeting, Workout, Project X..." />
+                </div>
+                <div class="input-group">
+                    <label for="activity-time" class="block mb-1 text-sm">Date & Time</label>
+                    <input type="datetime-local" id="activity-time" required />
+                </div>
+                <div class="input-group">
+                    <label for="activity-venue" class="block mb-1 text-sm">Venue/Link</label>
+                    <input type="text" id="activity-venue" required placeholder="Office, Zoom, Gym..." />
+                </div>
+                <div class="input-group">
+                    <label for="activity-resources" class="block mb-1 text-sm">Resources/Notes</label>
+                    <input type="text" id="activity-resources" placeholder="Laptop, Book, Documents..." />
+                </div>
+                <div class="md:col-span-2 mt-4">
+                    <button type="submit" class="btn-primary w-full py-2 rounded-lg font-bold">
+                        <i class="fas fa-plus mr-2"></i> Add Activity
+                    </button>
+                </div>
+            </form>
+        </div>
+
+        <!-- Activity List -->
+        <div class="card p-6">
+            <h2 class="text-xl font-semibold mb-4 text-gray-800">Upcoming Schedule</h2>
+            <p id="loading-message" class="text-center text-gray-500 py-8">Loading activities...</p>
+            <div id="activities-list">
+                <!-- Activities will be injected here -->
+            </div>
+            <p id="no-activities" class="text-center text-gray-500 py-8 hidden">You have no scheduled activities. Enjoy your free time!</p>
+        </div>
+    </div>
+
+    <!-- Firebase Imports and Logic -->
+    <script type="module">
+        // --- Firebase Imports ---
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, onSnapshot, deleteDoc, doc, setLogLevel, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // IMPORTANT: Global variables from the Canvas environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db;
+        let auth;
+        let userId = null;
+        let isAuthReady = false;
+        let allActivities = [];
+
+        // --- Notification State Management (Local to Session) ---
+        // Keeps track of which reminders have been sent for which activity to prevent spamming
+        const sentReminders = {}; // { activityId: ['15m', '0m'] }
+        let reminderIntervalId = null;
+
+        // --- Utility Functions ---
+
+        /**
+         * Converts Firestore timestamp string to a readable format and checks for overdue status.
+         * @param {string} isoString - The ISO time string from Firestore.
+         * @returns {{formattedDate: string, isOverdue: boolean}}
+         */
+        const formatDate = (isoString) => {
+            const date = new Date(isoString);
+            const now = new Date();
+            const isOverdue = date < now;
+
+            const options = {
+                weekday: 'short', month: 'short', day: 'numeric',
+                hour: '2-digit', minute: '2-digit', hour12: true
+            };
+            const formattedDate = date.toLocaleString(undefined, options);
+
+            return { formattedDate, isOverdue };
+        };
+
+        // --- Notification Logic ---
+
+        const notificationStatusEl = document.getElementById('notification-status');
+        const enableNotificationsBtn = document.getElementById('enable-notifications');
+        const notificationStatusCard = document.getElementById('notification-status-card');
+
+        /**
+         * Requests permission from the user for desktop notifications.
+         */
+        const requestNotificationPermission = async () => {
+            if (!("Notification" in window)) {
+                notificationStatusEl.textContent = "Notifications not supported by this browser.";
+                notificationStatusCard.classList.remove('bg-white');
+                notificationStatusCard.classList.add('bg-red-100', 'border-red-400');
+                enableNotificationsBtn.classList.add('hidden');
+                return false;
+            }
+
+            try {
+                const permission = await Notification.requestPermission();
+                updateNotificationStatus(permission);
+                return permission === 'granted';
+            } catch (error) {
+                console.error("Error requesting notification permission:", error);
+                updateNotificationStatus('denied');
+                return false;
+            }
+        };
+
+        const updateNotificationStatus = (permission) => {
+            enableNotificationsBtn.classList.add('hidden');
+            notificationStatusCard.classList.remove('bg-red-100', 'bg-yellow-100', 'bg-green-100');
+            notificationStatusCard.classList.remove('border-red-400', 'border-yellow-400', 'border-green-400');
+
+            if (permission === 'granted') {
+                notificationStatusEl.innerHTML = '<i class="fas fa-check-circle text-green-600 mr-2"></i> Notifications are **ON**. You will receive reminders.';
+                notificationStatusCard.classList.add('bg-green-100');
+            } else if (permission === 'denied') {
+                notificationStatusEl.innerHTML = '<i class="fas fa-times-circle text-red-600 mr-2"></i> Notifications are **BLOCKED**. Please enable them in your browser settings.';
+                notificationStatusCard.classList.add('bg-red-100');
+            } else { // default
+                notificationStatusEl.innerHTML = '<i class="fas fa-exclamation-triangle text-yellow-600 mr-2"></i> Notifications are required for reminders.';
+                enableNotificationsBtn.classList.remove('hidden');
+                notificationStatusCard.classList.add('bg-yellow-100');
+            }
+        };
+
+        /**
+         * Creates and displays a browser notification.
+         */
+        const showNotification = (title, body) => {
+            if (Notification.permission === 'granted') {
+                new Notification(title, {
+                    body: body,
+                    icon: "https://placehold.co/128x128/4f46e5/ffffff?text=PLAN",
+                    vibrate: [200, 100, 200]
+                });
+            }
+        };
+
+        // --- Core Reminder Scheduler ---
+
+        /**
+         * Checks all activities against the current time and triggers reminders.
+         */
+        const checkReminders = () => {
+            if (Notification.permission !== 'granted') return;
+
+            const now = new Date().getTime(); // Current time in milliseconds
+            const ONE_MINUTE_MS = 60000;
+
+            allActivities.forEach(activity => {
+                const activityTimeMs = new Date(activity.time).getTime();
+                const timeDiffMs = activityTimeMs - now;
+                const timeDiffMinutes = Math.floor(timeDiffMs / ONE_MINUTE_MS);
+
+                const id = activity.id;
+                sentReminders[id] = sentReminders[id] || [];
+
+                // 1. 15-Minute Reminder Logic (T-15)
+                // Trigger if time is between 15 and 16 minutes away (to account for the 1-minute check interval)
+                if (timeDiffMinutes >= 15 && timeDiffMinutes <= 16 && !sentReminders[id].includes('15m')) {
+                    showNotification(
+                        `Reminder: ${activity.activity} in 15 Minutes!`,
+                        `${activity.activity} starts soon at ${formatDate(activity.time).formattedDate}. Venue: ${activity.venue}. Resources: ${activity.resources}`
+                    );
+                    sentReminders[id].push('15m');
+                    console.log(`[Reminder Sent] 15m for ${activity.activity}`);
+                }
+
+                // 2. Exact Time Reminder Logic (T-0)
+                // Trigger if time is between 0 minutes (start time) and 1 minute ago (to catch exact start time)
+                if (timeDiffMinutes >= -1 && timeDiffMinutes <= 0 && !sentReminders[id].includes('0m')) {
+                    showNotification(
+                        `ACTIVITY START: ${activity.activity}`,
+                        `It's time for ${activity.activity}! Go to ${activity.venue}.`
+                    );
+                    sentReminders[id].push('0m');
+                    console.log(`[Reminder Sent] 0m for ${activity.activity}`);
+                }
+            });
+
+            // Start the interval if not already running
+            if (!reminderIntervalId) {
+                reminderIntervalId = setInterval(checkReminders, ONE_MINUTE_MS); // Check every minute
+                console.log("Reminder interval started (every 60 seconds).");
+            }
+        };
+
+
+        // --- Firestore Data Functions ---
+
+        /**
+         * Initializes Firebase and authenticates the user.
+         */
+        const initializeFirebase = async () => {
+            try {
+                if (Object.keys(firebaseConfig).length === 0) {
+                    console.error("Firebase config is missing. Cannot initialize Firestore.");
+                    document.getElementById('loading-message').textContent = "Error: Firebase configuration is missing.";
+                    return;
+                }
+
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                // Set Firestore log level for debugging
+                setLogLevel('error'); // Use 'debug' if troubleshooting
+
+                const authPromise = new Promise((resolve) => {
+                    onAuthStateChanged(auth, async (user) => {
+                        if (user) {
+                            userId = user.uid;
+                            console.log("Authenticated with UID:", userId);
+                        } else {
+                            if (initialAuthToken) {
+                                // Sign in using the custom token provided by the environment
+                                await signInWithCustomToken(auth, initialAuthToken);
+                            } else {
+                                // Fallback to anonymous sign-in if no token is available
+                                const anonymousUser = await signInAnonymously(auth);
+                                userId = anonymousUser.user.uid;
+                                console.log("Signed in anonymously. UID:", userId);
+                            }
+                        }
+                        isAuthReady = true;
+                        resolve();
+                    });
+                });
+                await authPromise;
+            } catch (error) {
+                console.error("Firebase Initialization or Authentication Error:", error);
+                document.getElementById('loading-message').textContent = "Authentication Error. Check console for details.";
+            }
+        };
+
+        /**
+         * Adds a new activity to Firestore.
+         */
+        const addActivity = async (data) => {
+            if (!db || !userId) {
+                console.error("Database not initialized or user not logged in.");
+                return;
+            }
+
+            try {
+                const activitiesColRef = collection(db, `artifacts/${appId}/users/${userId}/activities`);
+                await addDoc(activitiesColRef, {
+                    ...data,
+                    timestamp: serverTimestamp()
+                });
+                console.log("Activity successfully added:", data.activity);
+            } catch (e) {
+                console.error("Error adding document: ", e);
+            }
+        };
+
+        /**
+         * Deletes an activity from Firestore.
+         */
+        const deleteActivity = async (id) => {
+            if (!db || !userId) return;
+
+            try {
+                const activityDocRef = doc(db, `artifacts/${appId}/users/${userId}/activities`, id);
+                await deleteDoc(activityDocRef);
+                console.log("Activity successfully deleted:", id);
+                // Also remove local reminder status
+                delete sentReminders[id];
+            } catch (e) {
+                console.error("Error deleting document: ", e);
+            }
+        };
+
+        /**
+         * Sets up the real-time listener for activities.
+         */
+        const setupRealtimeListener = () => {
+            if (!db || !userId) return;
+
+            const activitiesColRef = collection(db, `artifacts/${appId}/users/${userId}/activities`);
+            const q = activitiesColRef; // Simple query, not using orderBy to avoid index issues
+
+            onSnapshot(q, (snapshot) => {
+                const activities = [];
+                snapshot.forEach(doc => {
+                    activities.push({ id: doc.id, ...doc.data() });
+                });
+
+                // Sort activities by time (future activities first, then past)
+                activities.sort((a, b) => new Date(a.time) - new Date(b.time));
+
+                allActivities = activities;
+                renderActivities(activities);
+                document.getElementById('loading-message').classList.add('hidden');
+                document.getElementById('no-activities').classList.toggle('hidden', activities.length > 0);
+
+                // Start or ensure reminder check is running
+                checkReminders();
+            }, (error) => {
+                console.error("Error listening to Firestore updates:", error);
+            });
+        };
+
+        // --- UI Rendering ---
+
+        /**
+         * Renders the list of activities to the DOM.
+         */
+        const renderActivities = (activities) => {
+            const listEl = document.getElementById('activities-list');
+            listEl.innerHTML = ''; // Clear previous content
+
+            if (activities.length === 0) return;
+
+            // Create table structure
+            const tableHTML = `
+                <table class="min-w-full divide-y divide-gray-200">
+                    <thead class="bg-gray-50">
+                        <tr>
+                            <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider"></th>
+                            <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Activity</th>
+                            <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider hidden sm:table-cell">When</th>
+                            <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider hidden md:table-cell">Venue</th>
+                            <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider hidden md:table-cell">Resources</th>
+                            <th class="px-3 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody class="bg-white divide-y divide-gray-200">
+                        ${activities.map(activity => createActivityRow(activity)).join('')}
+                    </tbody>
+                </table>
+            `;
+            listEl.innerHTML = tableHTML;
+
+            // Attach delete listeners
+            activities.forEach(activity => {
+                const deleteBtn = document.getElementById(`delete-${activity.id}`);
+                if (deleteBtn) {
+                    deleteBtn.addEventListener('click', () => deleteActivity(activity.id));
+                }
+            });
+        };
+
+        /**
+         * Generates the HTML for a single activity row.
+         */
+        const createActivityRow = (activity) => {
+            const { formattedDate, isOverdue } = formatDate(activity.time);
+            
+            // Check for upcoming status (within 1 hour is "soon")
+            const now = new Date().getTime();
+            const activityTimeMs = new Date(activity.time).getTime();
+            const diffInMinutes = (activityTimeMs - now) / 60000;
+            const isSoon = diffInMinutes > 0 && diffInMinutes <= 60;
+
+            let indicatorHTML = '';
+            if (isOverdue) {
+                indicatorHTML = `<i class="fas fa-clock text-red-500" title="Overdue"></i>`;
+            } else if (isSoon) {
+                indicatorHTML = `<span class="h-3 w-3 block rounded-full bg-green-500 reminder-indicator" title="Upcoming Reminder"></span>`;
+            } else {
+                indicatorHTML = `<span class="h-3 w-3 block rounded-full bg-gray-300" title="Scheduled"></span>`;
+            }
+
+            return `
+                <tr class="activity-row">
+                    <td class="px-3 py-4 whitespace-nowrap w-4">${indicatorHTML}</td>
+                    <td class="px-3 py-4 whitespace-nowrap">
+                        <div class="font-semibold text-gray-900">${activity.activity}</div>
+                        <div class="text-sm text-gray-500 sm:hidden">${formattedDate}</div>
+                    </td>
+                    <td class="px-3 py-4 whitespace-nowrap text-sm ${isOverdue ? 'text-red-500 font-medium' : 'text-gray-500'} hidden sm:table-cell">${formattedDate}</td>
+                    <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500 hidden md:table-cell">${activity.venue}</td>
+                    <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500 hidden md:table-cell">${activity.resources || '-'}</td>
+                    <td class="px-3 py-4 whitespace-nowrap text-right text-sm font-medium">
+                        <button id="delete-${activity.id}" class="text-red-600 hover:text-red-900 transition">
+                            <i class="fas fa-trash-alt"></i>
+                        </button>
+                    </td>
+                </tr>
+            `;
+        };
+
+        // --- Event Listeners and Initialization ---
+
+        document.addEventListener('DOMContentLoaded', async () => {
+            await initializeFirebase();
+            if (isAuthReady) {
+                setupRealtimeListener();
+            }
+
+            // Handle Notification Permission Button Click
+            enableNotificationsBtn.addEventListener('click', requestNotificationPermission);
+            // Check initial status
+            updateNotificationStatus(Notification.permission);
+
+            // Handle Form Submission
+            document.getElementById('activity-form').addEventListener('submit', async (e) => {
+                e.preventDefault();
+
+                const form = e.target;
+                const activity = document.getElementById('activity-name').value.trim();
+                const time = document.getElementById('activity-time').value;
+                const venue = document.getElementById('activity-venue').value.trim();
+                const resources = document.getElementById('activity-resources').value.trim();
+
+                if (!activity || !time || !venue) {
+                    // Simple error handling for required fields
+                    console.error("Please fill in all required fields.");
+                    return;
+                }
+
+                // Check if the time is in the past
+                if (new Date(time) < new Date()) {
+                    // Display a custom error instead of alert
+                    alertMessage("Cannot schedule activity in the past.", "error");
+                    return;
+                }
+
+                const newActivity = {
+                    activity: activity,
+                    time: time, // ISO format for easy sorting and comparison
+                    venue: venue,
+                    resources: resources
+                };
+
+                await addActivity(newActivity);
+
+                // Reset form fields
+                form.reset();
+                document.getElementById('activity-time').value = '';
+            });
+
+             // Simple custom alert implementation (replace alert())
+            function alertMessage(message, type = "info") {
+                const colors = {
+                    info: 'bg-blue-500',
+                    error: 'bg-red-500',
+                    success: 'bg-green-500'
+                };
+                const alertDiv = document.createElement('div');
+                alertDiv.className = `fixed top-4 right-4 z-50 p-4 rounded-lg shadow-xl text-white font-semibold ${colors[type]}`;
+                alertDiv.textContent = message;
+                document.body.appendChild(alertDiv);
+                setTimeout(() => {
+                    alertDiv.remove();
+                }, 4000);
+            }
+        });
+    </script>
+</body>
+</html>
